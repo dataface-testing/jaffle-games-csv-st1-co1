@@ -1,0 +1,182 @@
+# yaml-language-server: $schema=https://docs.dbtcharts.com/schema/board.json
+title: Jaffle Games Portfolio Health
+source: jaffle_games
+notes: Monthly portfolio view of net revenue and active players, using the transaction, title, and session extracts.
+text: |
+  Covers the 12 complete months from August 2025 through July 2026. Net revenue is gross receipts less storefront fees; refunds and chargebacks are reversed and shown separately. August 2026 is partial and excluded.
+width: 1440
+
+queries:
+  latest_month:
+    notes: Latest complete month shared by the transaction and session extracts.
+    sql: |
+      WITH max_months AS (
+        SELECT
+          (SELECT MAX(date_trunc('month', timezone('UTC', timezone('America/New_York', CAST(transaction_at AS TIMESTAMP))))) FROM transactions) AS transaction_month,
+          (SELECT MAX(date_trunc('month', CAST(session_start_at AS TIMESTAMP))) FROM play_sessions) AS session_month
+      ),
+      completed_month AS (
+        SELECT LEAST(transaction_month, session_month) - INTERVAL '1 month' AS month
+        FROM max_months
+      ),
+      revenue AS (
+        SELECT SUM(
+          CASE WHEN transaction_type IN ('refund', 'chargeback') THEN -1 ELSE 1 END
+          * (gross_amount_usd - platform_fee_usd)
+        ) AS net_revenue_usd
+        FROM transactions
+        WHERE date_trunc('month', timezone('UTC', timezone('America/New_York', CAST(transaction_at AS TIMESTAMP)))) = (SELECT month FROM completed_month)
+      ),
+      activity AS (
+        SELECT COUNT(DISTINCT player_id) AS monthly_active_players
+        FROM play_sessions
+        WHERE date_trunc('month', CAST(session_start_at AS TIMESTAMP)) = (SELECT month FROM completed_month)
+      )
+      SELECT
+        (SELECT month FROM completed_month) AS month,
+        revenue.net_revenue_usd,
+        activity.monthly_active_players,
+        revenue.net_revenue_usd / NULLIF(activity.monthly_active_players, 0) AS net_revenue_per_active_player
+      FROM revenue CROSS JOIN activity
+    formats:
+      net_revenue_usd: currency
+      net_revenue_per_active_player: currency_full
+
+  revenue_by_stream:
+    notes: Monthly net receipts by transaction stream, with reversals grouped separately because the source does not identify the original stream for a refund.
+    sql: |
+      WITH transaction_months AS (
+        SELECT
+          date_trunc('month', timezone('UTC', timezone('America/New_York', CAST(transaction_at AS TIMESTAMP)))) AS month,
+          CASE transaction_type
+            WHEN 'premium_purchase' THEN 'Premium'
+            WHEN 'iap' THEN 'IAP'
+            WHEN 'season_pass' THEN 'Season pass'
+            WHEN 'dlc' THEN 'DLC'
+            WHEN 'refund' THEN 'Refunds & chargebacks'
+            WHEN 'chargeback' THEN 'Refunds & chargebacks'
+            ELSE 'Other'
+          END AS stream,
+          CASE WHEN transaction_type IN ('refund', 'chargeback') THEN -1 ELSE 1 END
+            * (gross_amount_usd - platform_fee_usd) AS net_revenue_usd
+        FROM transactions
+      ),
+      latest_month AS (
+        SELECT MAX(month) AS month FROM transaction_months
+      )
+      SELECT month, stream, SUM(net_revenue_usd) AS net_revenue_usd
+      FROM transaction_months
+      WHERE month < (SELECT month FROM latest_month)
+      GROUP BY month, stream
+      ORDER BY month, stream
+    formats:
+      net_revenue_usd: currency
+
+  monthly_active_players:
+    notes: Distinct players with at least one session per title and month; duplicate session rows do not inflate this count.
+    sql: |
+      WITH session_months AS (
+        SELECT
+          date_trunc('month', CAST(session_start_at AS TIMESTAMP)) AS month,
+          title_id,
+          player_id
+        FROM play_sessions
+      ),
+      latest_month AS (
+        SELECT MAX(month) AS month FROM session_months
+      )
+      SELECT
+        session_months.month,
+        titles.title_name,
+        COUNT(DISTINCT session_months.player_id) AS active_players
+      FROM session_months
+      JOIN titles USING (title_id)
+      WHERE session_months.month < (SELECT month FROM latest_month)
+      GROUP BY session_months.month, titles.title_name
+      ORDER BY session_months.month, titles.title_name
+
+  revenue_by_title:
+    notes: Net receipts per title across the 12 complete months in the extracts.
+    sql: |
+      WITH transaction_months AS (
+        SELECT
+          date_trunc('month', timezone('UTC', timezone('America/New_York', CAST(transaction_at AS TIMESTAMP)))) AS month,
+          title_id,
+          CASE WHEN transaction_type IN ('refund', 'chargeback') THEN -1 ELSE 1 END
+            * (gross_amount_usd - platform_fee_usd) AS net_revenue_usd
+        FROM transactions
+      ),
+      latest_month AS (
+        SELECT MAX(month) AS month FROM transaction_months
+      )
+      SELECT titles.title_name, SUM(transaction_months.net_revenue_usd) AS net_revenue_usd
+      FROM transaction_months
+      JOIN titles USING (title_id)
+      WHERE transaction_months.month < (SELECT month FROM latest_month)
+      GROUP BY titles.title_name
+      ORDER BY net_revenue_usd DESC
+    formats:
+      net_revenue_usd: currency
+
+charts:
+  latest_revenue:
+    type: kpi
+    query: latest_month
+    label: Latest full-month net revenue
+    value: net_revenue_usd
+
+  latest_mau:
+    type: kpi
+    query: latest_month
+    label: Monthly active players
+    value: monthly_active_players
+
+  revenue_per_player:
+    type: kpi
+    query: latest_month
+    label: Net revenue per active player
+    value: net_revenue_per_active_player
+
+  stream_trend:
+    type: line
+    query: revenue_by_stream
+    title: Monthly Net Revenue by Stream
+    x: month
+    y: net_revenue_usd
+    color: stream
+
+  mau_trend:
+    type: line
+    query: monthly_active_players
+    title: Monthly Active Players by Title
+    x: month
+    y: active_players
+    color: title_name
+    style:
+      key:
+        type: legend
+
+  title_revenue:
+    type: bar
+    query: revenue_by_title
+    title: Net Revenue by Title · 12 Complete Months
+    x: title_name
+    y: net_revenue_usd
+
+rows:
+  - cols:
+      - width: "17%"
+        rows:
+          - latest_revenue
+          - latest_mau
+          - revenue_per_player
+      - width: "83%"
+        rows:
+          - stream_trend
+  - cols:
+      - width: "55%"
+        rows:
+          - mau_trend
+      - width: "45%"
+        rows:
+          - title_revenue
