@@ -108,11 +108,15 @@ queries:
       ),
       latest_month AS (
         SELECT MAX(month) AS month FROM transaction_months
+      ),
+      complete_month_transactions AS (
+        SELECT title_id, net_revenue_usd
+        FROM transaction_months
+        WHERE month < (SELECT month FROM latest_month)
       )
-      SELECT titles.title_name, SUM(transaction_months.net_revenue_usd) AS net_revenue_usd
-      FROM transaction_months
-      JOIN titles USING (title_id)
-      WHERE transaction_months.month < (SELECT month FROM latest_month)
+      SELECT titles.title_name, COALESCE(SUM(complete_month_transactions.net_revenue_usd), 0) AS net_revenue_usd
+      FROM titles
+      LEFT JOIN complete_month_transactions USING (title_id)
       GROUP BY titles.title_name
       ORDER BY net_revenue_usd DESC
     formats:
